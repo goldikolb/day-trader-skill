@@ -350,7 +350,15 @@ class Network(unittest.TestCase):
 
     def test_still_busy_is_one_plain_error(self):
         self.answers(429, 429, 429, 429)
-        code, out, err = run(["check", "TSLA", "--now", "2026-10-19 10:15"])
+        # Freeze the clock on the fixture's session: otherwise, once 2026-10-19 drifts
+        # past Yahoo's ~60-day window for 5-minute bars, entry.py refuses before it ever
+        # calls Yahoo, and the 429 path this test is about is never reached.
+        real_utc_now = entry.utc_now
+        entry.utc_now = lambda: datetime.datetime(2026, 10, 19, 14, 15)  # 10:15 a.m. New York (EDT)
+        try:
+            code, out, err = run(["check", "TSLA", "--now", "2026-10-19 10:15"])
+        finally:
+            entry.utc_now = real_utc_now
         self.assertEqual(code, 1)
         self.assertIn("HTTP 429", err)
         self.assertNotIn("Traceback", err)
