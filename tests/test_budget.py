@@ -372,3 +372,25 @@ class WeightsMode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InteractiveBrokers(unittest.TestCase):
+    def test_ibkr_orders_are_live_unless_paper_is_written(self):
+        self.assertFalse(size.is_paper({"broker": "ibkr"}))
+        self.assertTrue(size.is_paper({"broker": "ibkr", "paper": True}))
+        self.assertTrue(size.is_paper({"broker": "alpaca"}))
+
+    def test_the_report_says_the_stop_is_manual(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = cfg(broker="ibkr")
+            del c["paper"]
+            cpath, out = os.path.join(d, "config.json"), os.path.join(d, "orders.json")
+            with open(cpath, "w") as fh:
+                json.dump(c, fh)
+            code, text, _ = run(["--plan", PLAN, "--config", cpath, "--portfolio", os.path.join(d, "none"),
+                                 "--now", NOW, "--write", out])
+            self.assertEqual(code, 0)
+            self.assertIn("you put in yourself in IBKR", text)
+            self.assertNotIn("place_stock_order", text)
+            with open(out) as fh:
+                self.assertIs(json.load(fh)["paper"], False)

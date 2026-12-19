@@ -61,7 +61,8 @@ batch that is fine order by order but breaks a limit together is caught.
 
 | check | blocks when |
 | --- | --- |
-| format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (Alpaca's rule), a limit order with no limit price; a bracket that is not whole shares, not `day` or `gtc`, or misses its stop-loss or take-profit |
+| format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (Alpaca's rule), a limit order with no limit price; a bracket that is not whole shares, not `day` or `gtc`, or misses its stop-loss or take-profit. With `"broker": "ibkr"` also: a notional amount, fractional shares, a type other than market or limit, a `time_in_force` other than `day`, `gtc` or `opg`, extended hours (the IBKR connector cannot draft them) |
+| ibkr | (no block, warnings) with `"broker": "ibkr"` the account counts as LIVE unless the config says `"paper": true`, and every entry warns that the stop is not sent with the order: the user puts it in IBKR after the fill |
 | asset | an option symbol while `allow_options` is false; crypto or anything that is not a US stock or ETF ticker |
 | short | a sell of more than you hold (`allow_short` false) |
 | blocked | (entries) the ticker is on the `blocked` list |

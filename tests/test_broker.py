@@ -305,3 +305,82 @@ class Flow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+TSLA_IBKR = {"contract_id_ex": "76792991", "side": "BUY", "quantity": 8, "order_type": "MARKET",
+             "time_in_force": "DAY"}
+
+
+class InteractiveBrokers(unittest.TestCase):
+    def test_the_instruction_has_no_bracket_legs_and_no_why(self):
+        self.assertEqual(ticket.ibkr_input(tsla(), "76792991"), TSLA_IBKR)
+        limit = ticket.ibkr_input(tsla(type="limit", limit_price="364.00"), 76792991)
+        self.assertEqual((limit["order_type"], limit["limit_price"], limit["contract_id_ex"]),
+                         ("LIMIT", 364.0, "76792991"))
+        self.assertIn("search_contracts", ticket.ibkr_input(tsla())["contract_id_ex"])
+
+    def test_what_the_connector_cannot_draft(self):
+        self.assertEqual(ticket.ibkr_problems(tsla()), [])
+        self.assertTrue(ticket.ibkr_problems(AAPL))
+        self.assertTrue(ticket.ibkr_problems(tsla(qty="0.5")))
+        self.assertTrue(ticket.ibkr_problems(tsla(type="stop", stop_price="350")))
+        self.assertTrue(ticket.ibkr_problems(tsla(time_in_force="ioc")))
+
+    def test_live_unless_paper_is_written(self):
+        self.assertFalse(ticket.is_paper({"broker": "ibkr"}))
+        self.assertTrue(ticket.is_paper({"broker": "ibkr", "paper": True}))
+        self.assertTrue(ticket.is_paper({}))
+        self.assertEqual(ticket.tool_name({"broker": "ibkr"}), "create_order_instruction")
+
+    def test_the_manual_stop_is_on_the_ticket(self):
+        lines = " ".join(ticket.ibkr_stop_lines(tsla()))
+        self.assertIn("cannot send the stop-loss", lines)
+        self.assertIn("SELL 8 TSLA, stop 358.32", lines)
+        self.assertEqual(ticket.ibkr_stop_lines({"symbol": "TSLA", "side": "sell", "qty": "8"}), [])
+
+
+class IbkrFlow(unittest.TestCase):
+    """The same files as Flow, with "broker": "ibkr" and no "paper" key (Flow's own tests are not rerun)."""
+    tearDown, args, run_risk, state_doc = Flow.tearDown, Flow.args, Flow.run_risk, Flow.state_doc
+
+    def setUp(self):
+        Flow.setUp(self)
+        with open(self.cfg) as fh:
+            c = json.load(fh)
+        c["broker"] = "ibkr"
+        del c["paper"]
+        with open(self.cfg, "w") as fh:
+            json.dump(c, fh)
+
+    def test_show_and_approve_with_the_contract_id(self):
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1", "--conid", "76792991"))
+        self.assertEqual(code, 0)
+        self.assertIn("ORDER 1 of 1, LIVE ACCOUNT, REAL MONEY, Interactive Brokers", text)
+        self.assertIn("create_order_instruction", text)
+        self.assertIn('"contract_id_ex": "76792991"', text)
+        self.assertNotIn("stop_loss_stop_price", text)
+        self.assertIn("SELL 8 TSLA, stop 358.32", text)
+        self.assertIn("press\n  Submit there", text)
+        code, text, _ = run(self.args("show", "--index", "1", "--json", "--conid", "76792991"))
+        t = json.loads(text)
+        self.assertEqual((t["tool"], t["tool_input"], t["paper"]), ("create_order_instruction", TSLA_IBKR, False))
+
+        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes", "--conid", "76792991"))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(text[text.index("{"):text.index("}") + 1]), TSLA_IBKR)
+        self.assertIn("press Submit", text)
+        self.assertIs(self.state_doc()["orders"][-1]["paper"], False)
+
+    def test_an_order_ibkr_cannot_take_is_never_ready(self):
+        with open(self.orders) as fh:
+            doc = json.load(fh)
+        doc["orders"][0]["qty"] = "0.5"
+        with open(self.orders, "w") as fh:
+            json.dump(doc, fh)
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertEqual(code, 1)
+        self.assertNotIn('Reply "yes"', text)
+        code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 1)
