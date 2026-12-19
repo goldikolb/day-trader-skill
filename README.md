@@ -16,17 +16,19 @@ past day the same setup fired, and tells you the honest odds.
 And no trade goes through until you say yes. Nothing in this pack can place
 an order on its own. Paper trading is the default.
 
-> **Looking for the original Trader skill?** Copy an investor's 13F, the
-> stock screener, tax lots and rebalancing live in
-> [github.com/Jakeschincariol/trader-skill](https://github.com/Jakeschincariol/trader-skill).
-> This repo is its day-trading sequel: the Trader skill v2.
+> **A fork.** This repo is goldikolb's fork of
+> [Jake Schincariol's day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill),
+> the day-trading sequel to his original
+> [Trader skill](https://github.com/Jakeschincariol/trader-skill) (copy an
+> investor's 13F, the stock screener, tax lots and rebalancing). All credit for
+> the original pack goes to him.
 
 ## Install
 
 Paste this into Claude:
 
 ```
-https://github.com/Jakeschincariol/day-trader-skill
+https://github.com/goldikolb/day-trader-skill
 
 install skill
 ```
@@ -34,7 +36,7 @@ install skill
 Or as a plugin, in Claude Code:
 
 ```
-/plugin marketplace add Jakeschincariol/day-trader-skill
+/plugin marketplace add goldikolb/day-trader-skill
 /plugin install day-trader-skill@day-trader-skill
 ```
 
@@ -43,7 +45,7 @@ Claude Code namespaces plugin skills, so installed as a plugin they show up as
 plain `/trader-scanner`:
 
 ```bash
-git clone https://github.com/Jakeschincariol/day-trader-skill.git
+git clone https://github.com/goldikolb/day-trader-skill.git
 cp -r day-trader-skill/trader-* ~/.claude/skills/
 ```
 
@@ -116,7 +118,9 @@ An example, the trade in the reel: Tesla, Monday October 19 2026, real data.
 8. **`/trader-broker`** shows you the ticket in plain words. You type yes for
    that exact order. Claude calls your brokerage connector (Alpaca's MCP
    server, paper account by default), and Claude's own "Allow once / Deny"
-   card asks you one more time.
+   card asks you one more time. With Interactive Brokers (`"broker": "ibkr"`)
+   Claude only drafts the order with IBKR's connector and you press Submit
+   in IBKR; the stop-loss you enter yourself in IBKR after the fill.
 9. **`/trader-alerts`** rings on the stop, the target and at 3:55 PM to
    flatten whatever is still open.
 
@@ -168,7 +172,9 @@ selling or leverage unless you turn them on.
 
 **Paper first.** `"paper": true` is the default in `config.example.json`, and
 Alpaca's MCP server defaults to its paper account. Keys live in environment
-variables, never in the chat.
+variables, never in the chat. The Interactive Brokers connector cannot be
+limited to a paper account, so with `"broker": "ibkr"` every ticket says real
+money unless you write `"paper": true` yourself.
 
 **The Time Machine is a simulation, not a prediction.** It is built from the
 stock's own last 60 days of 5-minute bars. The future can do things those 60
@@ -213,4 +219,7 @@ trader-pelosi/      SKILL.md, ptr.py
 tests/              unittest suite + offline fixtures
 ```
 
-MIT. Made by [Jake Schincariol](https://opusjake.ai).
+MIT, see [LICENSE](LICENSE). Originally made by
+[Jake Schincariol](https://opusjake.ai)
+([upstream repo](https://github.com/Jakeschincariol/day-trader-skill)).
+This fork is maintained by [goldikolb](https://github.com/goldikolb).

@@ -169,8 +169,12 @@ def read_json(path, what):
 
 def load_config(path):
     cfg = dict(DEFAULTS)
+    raw = {}
     if path and os.path.exists(path):
-        cfg.update(read_json(path, "config"))
+        raw = read_json(path, "config")
+        cfg.update(raw)
+    if is_ibkr(cfg) and raw.get("paper") is not True:
+        cfg["paper"] = False     # the IBKR connector cannot be held to paper: LIVE unless written
     return cfg
 
 
@@ -441,7 +445,18 @@ def bracket_order(s):
     return o
 
 
-def plan_report(s, order, notes=()):
+def is_ibkr(cfg):
+    return str((cfg or {}).get("broker", "alpaca")).strip().lower() == "ibkr"
+
+
+def is_paper(cfg):
+    """Same rule as trader-broker: the IBKR connector cannot be held to paper, so LIVE unless "paper": true."""
+    if is_ibkr(cfg):
+        return (cfg or {}).get("paper") is True
+    return bool((cfg or {}).get("paper", True))
+
+
+def plan_report(s, order, notes=(), broker="alpaca"):
     lines = []
     setup = SETUP_WORDS.get(s["setup"], s["setup"] or "setup")
     lines.append("%s buy, %s, entry %s%s" % (s["symbol"], setup, _price(s["entry_plan"]),
@@ -471,7 +486,11 @@ def plan_report(s, order, notes=()):
                     _price(s["risk_per_share"]), money(s["max_loss"])))
     lines.append("A stop is an order, not a promise: in a fast market it can fill below %s." % _price(s["stop"]))
     lines.append("")
-    lines.append("Proposed bracket order (place_stock_order arguments, nothing has been placed):")
+    if broker == "ibkr":
+        lines.append("Proposed order (nothing has been placed). Interactive Brokers: only the buy goes through")
+        lines.append("the connector; the stop-loss and take-profit below you put in yourself in IBKR after the fill:")
+    else:
+        lines.append("Proposed bracket order (place_stock_order arguments, nothing has been placed):")
     how = "limit %s" % order["limit_price"] if order["type"] == "limit" else "market"
     lines.append("  buy %s %s, %s, day, take-profit %s, stop-loss %s"
                  % (order["qty"], order["symbol"], how, order["take_profit_limit_price"],
@@ -757,7 +776,7 @@ def write_orders(path, orders, cfg, source="", now_utc=None):
         "created_by": "trader-budget",
         "created_at": utc_iso(now_utc),
         "status": "proposed",
-        "paper": bool(cfg.get("paper", True)),
+        "paper": is_paper(cfg),
         "note": ("Proposals only. Nothing is placed until trader-risk passes each order "
                  "and you say yes to it in the chat."),
         "source": source,
@@ -812,7 +831,7 @@ def run_plan(a, cfg):
     if a.json:
         print(json.dumps({"sizing": s, "orders": [order] if order else [], "notes": notes}, indent=2))
     else:
-        print(plan_report(s, order, notes))
+        print(plan_report(s, order, notes, "ibkr" if is_ibkr(cfg) else "alpaca"))
         if order and a.write:
             print("Wrote 1 proposed bracket order to %s" % a.write)
     return 0 if order else 1
