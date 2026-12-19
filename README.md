@@ -118,7 +118,9 @@ An example, the trade in the reel: Tesla, Monday October 19 2026, real data.
 8. **`/trader-broker`** shows you the ticket in plain words. You type yes for
    that exact order. Claude calls your brokerage connector (Alpaca's MCP
    server, paper account by default), and Claude's own "Allow once / Deny"
-   card asks you one more time.
+   card asks you one more time. With Interactive Brokers (`"broker": "ibkr"`)
+   Claude only drafts the order with IBKR's connector and you press Submit
+   in IBKR; the stop-loss you enter yourself in IBKR after the fill.
 9. **`/trader-alerts`** rings on the stop, the target and at 3:55 PM to
    flatten whatever is still open.
 
@@ -170,7 +172,9 @@ selling or leverage unless you turn them on.
 
 **Paper first.** `"paper": true` is the default in `config.example.json`, and
 Alpaca's MCP server defaults to its paper account. Keys live in environment
-variables, never in the chat.
+variables, never in the chat. The Interactive Brokers connector cannot be
+limited to a paper account, so with `"broker": "ibkr"` every ticket says real
+money unless you write `"paper": true` yourself.
 
 **The Time Machine is a simulation, not a prediction.** It is built from the
 stock's own last 60 days of 5-minute bars. The future can do things those 60

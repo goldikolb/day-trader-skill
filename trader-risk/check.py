@@ -23,7 +23,11 @@ What blocks an order (every order):
   format        missing symbol or side, both or neither of qty / notional,
                 notional on anything but a market day order (Alpaca's rule),
                 a limit order without a limit price, unknown type; a bracket
-                that is not whole shares, not day / gtc, or misses a leg
+                that is not whole shares, not day / gtc, or misses a leg.
+                With "broker": "ibkr" (the Interactive Brokers connector) also:
+                a notional amount, fractional shares, a type other than market
+                or limit, a time_in_force other than day / gtc / opg, extended
+                hours (the connector cannot draft those)
   asset         options (OCC symbols) unless "allow_options": true; crypto
                 and anything that is not a stock or ETF
   short         selling more than you hold, unless "allow_short": true
@@ -377,6 +381,10 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    ibkr = str(c.get("broker", "alpaca")).strip().lower() == "ibkr"
+    if ibkr:
+        # The IBKR connector cannot be held to a paper account: LIVE unless the user says otherwise.
+        c["paper"] = (cfg or {}).get("paper") is True
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
     now_et = to_eastern(now_utc)
@@ -402,6 +410,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     batch_entries, batch_loss = 0, 0.0
     if not c.get("paper", True):
         top_warn.append("LIVE account (\"paper\": false): these orders use real money")
+    if ibkr:
+        top_warn.append("Interactive Brokers: the connector only drafts orders, you submit each one in IBKR. "
+                        "It cannot send a stop-loss or take-profit: put the stop in yourself right after the fill")
+        if c.get("paper"):
+            top_warn.append("your config says paper, but the IBKR connector cannot be limited to paper: "
+                            "check in IBKR which account you are signed in to")
     top_warn.extend(win_warns)
 
     def fresh(sym):
@@ -468,7 +482,18 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if o.get("take_profit_limit_price") is None or o.get("stop_loss_stop_price") is None:
                 reasons.append("format: a bracket order needs both take_profit_limit_price and "
                                "stop_loss_stop_price")
-        elif oc or o.get("advanced_instructions"):
+        if ibkr:
+            if notional is not None:
+                reasons.append("format: IBKR needs a number of shares (qty), not a dollar amount")
+            elif _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9:
+                reasons.append("format: IBKR orders here are whole shares only, got qty %r" % qty)
+            if typ not in ("market", "limit"):
+                reasons.append("format: the IBKR connector drafts market or limit orders only, got %r" % typ)
+            if tif not in ("day", "gtc", "opg"):
+                reasons.append("format: the IBKR connector takes time_in_force day, gtc or opg, got %r" % tif)
+            if o.get("extended_hours"):
+                reasons.append("format: the IBKR connector here does not draft extended-hours orders")
+        if not bracket and (oc or o.get("advanced_instructions")):
             warns.append("advanced order (%s): check every leg before you say yes"
                          % (oc or "advanced_instructions"))
 
@@ -577,6 +602,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if leg_stop and plan_stop and abs(leg_stop - plan_stop) > CENT:
                 warns.append("the bracket stop %s differs from the plan's stop %s: the bracket's is the one "
                              "the broker uses" % (_p(leg_stop), _p(plan_stop)))
+            if ibkr and leg_stop:
+                warns.append("IBKR: the stop %s is not sent with the order. Put in SELL %s stop %s in IBKR "
+                             "right after the buy fills" % (_p(leg_stop), _num(_f(qty) or 0), _p(leg_stop)))
             if stop and not leg_stop:
                 warns.append("the stop %s is in the plan only, not at the broker: set a stop alert "
                              "(trader-alerts: alerts.py add --from-plan)" % _p(stop))

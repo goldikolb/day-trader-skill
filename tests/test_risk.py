@@ -521,3 +521,43 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InteractiveBrokers(unittest.TestCase):
+    """"broker": "ibkr": the connector drafts market/limit STK orders only, has no brackets,
+    and cannot be held to a paper account."""
+
+    def test_the_tsla_bracket_passes_but_says_the_stop_is_manual(self):
+        res = check.check([tsla()], cfg(broker="ibkr", paper=None), now=at(NOW))
+        self.assertEqual(verdicts(res), ["PASS"], reasons(res))
+        self.assertIn("SELL 8 stop 358.32 in IBKR", warnings(res))
+        self.assertIs(res["paper"], False)
+        top = " | ".join(res["warnings"])
+        self.assertIn("LIVE account", top)
+        self.assertIn("cannot send a stop-loss", top)
+
+    def test_ibkr_counts_as_live_unless_the_config_says_paper(self):
+        c = cfg(broker="ibkr")
+        del c["paper"]
+        self.assertIs(check.check([tsla()], c, now=at(NOW))["paper"], False)
+        res = check.check([tsla()], cfg(broker="ibkr", paper=True), now=at(NOW))
+        self.assertIs(res["paper"], True)
+        self.assertIn("cannot be limited to paper", " | ".join(res["warnings"]))
+
+    def test_what_the_connector_cannot_draft_is_blocked(self):
+        c = cfg(broker="ibkr", require_stop=False)
+        for order, why in ((buy("KO", 100), "not a dollar amount"),
+                           ({"symbol": "KO", "side": "buy", "qty": "0.5", "type": "market",
+                             "time_in_force": "day"}, "whole shares"),
+                           ({"symbol": "KO", "side": "buy", "qty": "1", "type": "stop", "stop_price": "80",
+                             "time_in_force": "day"}, "market or limit"),
+                           ({"symbol": "KO", "side": "buy", "qty": "1", "type": "market",
+                             "time_in_force": "ioc"}, "day, gtc or opg")):
+            res = check.check([order], c, now=at(NOW))
+            self.assertEqual(verdicts(res), ["BLOCK"], order)
+            self.assertIn(why, reasons(res))
+
+    def test_alpaca_rules_are_unchanged(self):
+        res = check.check([tsla()], cfg(), now=at(NOW))
+        self.assertEqual(res["results"][0]["warnings"], [])
+        self.assertIs(res["paper"], True)

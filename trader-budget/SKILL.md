@@ -69,6 +69,12 @@ If `trader/config.json` does not exist, copy `config.example.json` into
 python3 "${CLAUDE_SKILL_DIR}/size.py" --write
 ```
 
+With `"broker": "ibkr"` the order file has the same shape (trader-risk and
+trader-broker translate it), the report says that the stop-loss and
+take-profit are entered by hand in IBKR, and the file's `"paper"` is false
+unless the config writes `"paper": true`. The limits are in US dollars: with
+a euro account, use the dollars you can really spend.
+
 Whole shares only: Alpaca takes no fractions in a bracket order. The size is
 the smallest of four limits:
 

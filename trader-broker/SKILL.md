@@ -4,16 +4,19 @@ description: >-
   Order Executor. Sends approved orders to your broker, paper trading by
   default, never without your yes. Shows each order as a plain ticket (a
   bracket shows its stop-loss, take-profit and the max loss at the stop)
-  plus the exact JSON for Alpaca's place_stock_order, records your yes word
-  for word, then Claude's own Allow once / Deny card asks again. Builds the
+  plus the exact JSON for Alpaca's place_stock_order or the Interactive
+  Brokers connector's create_order_instruction, records your yes word for
+  word, then Claude's own Allow once / Deny card (Alpaca) or IBKR's own
+  Submit button (Interactive Brokers) asks again. Builds the
   sell ticket that closes a day trade by your flat-by time, records fills,
   and logs each trade's max loss so trader-risk can hold the daily limit.
   Covers setting up Alpaca's official MCP server in Claude Desktop (paper by
   default, keys in env vars, never in chat), the Interactive Brokers
   connector, and setting order tools to "Needs approval". Use when the user
   says "place the order", "buy it", "execute", "send it to my broker",
-  "close my position", "flatten", "get me out", "connect Alpaca", "set up
-  paper trading", or after /trader-risk passes.
+  "close my position", "flatten", "get me out", "connect Alpaca", "connect
+  IBKR", "Interactive Brokers", "set up paper trading", or after
+  /trader-risk passes.
 argument-hint: "[order number]"
 ---
 
@@ -25,8 +28,10 @@ separate gates, every time, for every order:
 
 1. **trader-risk passed this exact order today** (matched by fingerprint).
 2. **The user typed an explicit yes for this one order** in the chat.
-3. **The user clicked Allow once** on Claude's own permission card, which
-   appears because the order tool is set to "Needs approval".
+3. **The user confirmed it a second time outside the chat.** Alpaca: Allow
+   once on Claude's own permission card (the order tool is set to "Needs
+   approval"). Interactive Brokers: Submit on the instruction inside IBKR,
+   because the connector only drafts it.
 
 Two yeses from the user, one PASS from the rules. No yes, no order.
 
@@ -35,6 +40,7 @@ Two yeses from the user, one PASS from the rules. No yes, no order.
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" show                     # every ticket, READY or not
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" approve --index 1 --reply "yes"
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" approve --index 1 --reply "yes" --conid 76792991   # IBKR
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" result --index 1 --status placed --broker-id ID --filled-qty 8 --filled-price 364.20
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" fill --symbol TSLA --side sell --qty 8 --price 370.04
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" flatten --symbol TSLA --qty 8
@@ -129,13 +135,70 @@ end at the close: one more reason to be flat by then.
 Interactive Brokers publishes a verified connector: claude.ai/directory/interactive-brokers
 (connector URL `https://api.ibkr.com/v1/api/mcp`). Add it from Customize >
 Connectors > Browse connectors and sign in to IBKR there, not in the chat.
-Its listing says Claude can draft trade instructions that are sent to the
-user's IBKR account for their review and approval, and that Claude never
-submits orders directly to the market. So with IBKR the final yes happens in
-IBKR as well. Set `"broker": "ibkr"` in `trader/config.json`. Set its tools
-that draft orders to Needs approval too.
+Checked against the connector's own tool descriptions on 2026-12-19; IBKR
+changes it, so call `whats_new` and re-check when something looks different.
 
-## Steps: the entry
+What the connector does, in this pack's words:
+
+- `get_flow_type` says how orders work for this sign-in. **REVIEW_AND_APPROVE**:
+  Claude can only create an *order instruction*, a draft. It reaches the
+  market only after the user opens the link and presses Submit in IBKR.
+  This pack only supports REVIEW_AND_APPROVE. If it says **AUTONOMOUS**
+  (live orders straight from Claude), stop and tell the user: this pack
+  does not use `submit_order`.
+- `create_order_instruction` drafts a stock order: `contract_id_ex`, `side`
+  BUY/SELL, `quantity`, `order_type` MARKET or LIMIT, `limit_price`,
+  `time_in_force` DAY, GTC, OPG (and ERL/EPD, which this pack does not use).
+  **No stop orders and no brackets.** It returns a link: always give it to the user.
+- `search_contracts` finds the contract id: take the row whose `symbol` is
+  exactly the ticker (US primary listing) and pass its
+  `underlying_contract_id` as a string to `ticket.py --conid`.
+- Read only: `get_account_summary`, `get_account_balances`,
+  `get_account_positions`, `get_account_orders`, `get_account_trades`,
+  `get_order_instructions`, `get_price_snapshot`.
+- `delete_order_instruction` removes a draft the user no longer wants.
+
+Config: `"broker": "ibkr"` in `trader/config.json`. **The connector cannot be
+held to a paper account** (IBKR says so), so with ibkr every ticket says LIVE
+ACCOUNT, REAL MONEY unless the user writes `"paper": true` themselves, and
+even then the ticket asks them to check in IBKR. Tool permissions: set
+`create_order_instruction` and `delete_order_instruction` to Needs approval,
+and block `submit_order`, `modify_order` and `cancel_order` if they show up.
+
+Money: IBKR sizes nothing for you and the pack's limits are in US dollars.
+With a euro account, buying a US stock needs dollars: IBKR converts or lends
+them depending on the account type. Put the USD you can really spend in
+`trader/portfolio.json` and keep `allow_margin` false.
+
+## Steps with Interactive Brokers
+
+1. `get_flow_type` once per session. Only REVIEW_AND_APPROVE goes on.
+2. `ticket.py show`. Only READY tickets go to the user. A ticket that says
+   CANNOT go to IBKR (dollar amount, fractional shares, stop type, ioc...) is
+   never offered; it goes back to trader-budget.
+3. `search_contracts` for the symbol, pick the exact US row, then
+   `ticket.py show --index N --conid <id>` and show that ONE ticket. Ask:
+   "Place this order? Reply yes or no."
+4. `ticket.py approve --index N --reply "<reply word for word>" --conid <id>`.
+   Only after "Recorded your yes", call `create_order_instruction` with
+   exactly the JSON it printed. Give the user the link it returns and say
+   plainly: nothing is bought until you press Submit in IBKR.
+5. `ticket.py result --index N --status placed --broker-id <instruction id>`.
+   In this pack "placed" means it left Claude: it counts toward the daily
+   limits even if the user never submits it. `--status failed --note ...`
+   if the call failed.
+6. **The stop is manual.** The ticket prints it: right after the buy fills,
+   the user enters SELL qty, stop at the plan's stop, in the IBKR app (and
+   the take-profit as a limit sell, linked OCA, if they want it). Until then
+   only trader-alerts watches the stop. Say this every time.
+7. Fills: `get_account_trades` (period TODAY) or `get_account_orders`
+   (`show_completed` true), then `ticket.py fill`.
+8. Flat by the close: `get_account_positions` for the qty, `ticket.py
+   flatten`, `/trader-risk`, yes, then the user cancels their own stop in
+   the IBKR app first (the connector cannot cancel live orders), then
+   `create_order_instruction` for the sell and Submit in IBKR.
+
+## Steps: the entry (Alpaca)
 
 1. `ticket.py show`. Only READY tickets go to the user. A ticket that is NOT
    READY or BLOCKED goes back to `/trader-risk`.
@@ -195,6 +258,9 @@ buttons: Allow once, Deny. Allow once sends it to the paper account. The
 
 - Never places an order without all three gates, and never two orders on one yes.
 - Never places orders from a scheduled or background task: nobody is there to say yes.
+  That covers IBKR drafts too: no `create_order_instruction` from a scheduled task.
+- With IBKR, never uses `submit_order` (AUTONOMOUS flow), and never tells the user
+  an order is protected by a stop before they put that stop in themselves.
 - Never asks for, reads, stores or repeats API keys or passwords.
 - Never switches `ALPACA_PAPER_TRADE` or `"paper"` to live. The user does that themselves.
 - Never calls `close_all_positions`, `cancel_all_orders`, option or crypto order tools on its own.
@@ -203,7 +269,8 @@ buttons: Allow once, Deny. Allow once sends it to the paper account. The
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
+- Paper trading by default with Alpaca (`"paper": true`). Going live is the user's own decision, in their
+  own config. With IBKR there is no paper switch in the connector: treat it as real money.
 - Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
