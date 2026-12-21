@@ -21,5 +21,8 @@
   "allow_margin": false,
   "allow_short": false,
   "pdt_guard": false,
+  "account_currency": "USD",
+  "fees": "none",
+  "max_fee_pct_of_gain": 50,
   "sec_user_agent": "Your Name you@example.com"
 }

@@ -21,6 +21,12 @@ work around the one moment that matters, your yes:
   fill      records a fill in trader/portfolio.json (cash and shares).
   flatten   builds a sell ticket that closes a symbol's open position by
             flat_by. It still goes through trader-risk and your yes.
+  account   writes your real cash from IBKR (get_account_balances) and the
+            exchange rate into trader/portfolio.json: "cash" becomes what you
+            can really spend in US dollars, after the currency-change fee.
+  price     writes a live IBKR quote (get_price_snapshot) into
+            trader/prices.json, the ask for a buy, so trader-budget and
+            trader-risk measure the risk from the price you would really pay.
   log       prints today's decisions.
 
     python3 ticket.py show                    # every order, READY or not
@@ -30,6 +36,8 @@ work around the one moment that matters, your yes:
     python3 ticket.py fill --symbol TSLA --side buy --qty 8 --price 364.20
     python3 ticket.py flatten --symbol TSLA --qty 8
     python3 ticket.py log
+    python3 ticket.py account --cash EUR=10 --cash USD=0 --rate EURUSD=1.0714
+    python3 ticket.py price SNAP --ask 5.84 --bid 5.83 --last 5.83
 
 Everything is written to trader/state/broker.json (append only). Dates are
 New York dates; --now "2026-10-19 10:15" pins the clock.
@@ -39,6 +47,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -264,6 +273,8 @@ def ibkr_stop_lines(order):
 
 def _money(v):
     f = float(v)
+    if f < -0.005:
+        return "-" + _money(-f)
     s = "{:,.2f}".format(f)
     return "$" + (s[:-3] if s.endswith(".00") else s)
 
@@ -315,8 +326,13 @@ def plain_parts(order):
             parts.append("take-profit %s" % _p(order["take_profit_limit_price"]))
         loss, stop = max_loss(order)
         if loss is not None:
-            parts.append("max loss about %s if the stop fills at %s (it can fill worse in a fast market)"
-                         % (_money(loss), _p(stop)))
+            plan = order.get("plan") or {}
+            fees = _f(plan.get("fees_round_trip"))
+            parts.append("max loss about %s%s if the stop fills at %s (it can fill worse in a fast market)"
+                         % (_money(loss), " with fees" if fees else "", _p(stop)))
+            if fees and _f(plan.get("net_gain_at_target")) is not None:
+                parts.append("fees about %s for the round trip: at the take-profit you keep about %s"
+                             % (_money(fees), _money(plan["net_gain_at_target"])))
         return parts
     if order.get("notional") is not None:
         what = "%s of %s" % (_money(order["notional"]), sym)
@@ -556,6 +572,94 @@ def log_fill(state_path, now, today, symbol, side, qty, price):
     write_json(state_path, state)
 
 
+# ---------------------------------------------------------------- IBKR balances and quotes -> files
+
+def _utc_stamp(now_utc):
+    return now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pairs(items, what):
+    """["EUR=10", "USD=0,GBP=1"] -> {"EUR": 10.0, "USD": 0.0, "GBP": 1.0}."""
+    out = {}
+    for item in items or []:
+        for part in str(item).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            k, sep, v = part.partition("=")
+            k = re.sub(r"[^A-Za-z]", "", k).upper()
+            try:
+                out[k] = float(v)
+            except ValueError:
+                raise TicketError("%s wants NAME=NUMBER, like EUR=10, got %r" % (what, part))
+            if not sep or not k:
+                raise TicketError("%s wants NAME=NUMBER, like EUR=10, got %r" % (what, part))
+    return out
+
+
+def fx_pct_of(cfg):
+    fees = (cfg or {}).get("fees")
+    if isinstance(fees, dict) and fees.get("fx_pct") is not None:
+        return float(fees["fx_pct"])
+    return 0.03      # IBKR AutoFX: about 0.03% on the rate (interactivebrokers.com, read 2026-12-21)
+
+
+def write_account(portfolio_path, cfg, cash, rates, now_utc):
+    """Cash per currency + exchange rates -> trader/portfolio.json. Positions are kept.
+
+    "cash" is the US dollars you can spend: the USD you hold plus every other currency
+    changed at its rate, minus the currency-change fee. Rounded down to the cent."""
+    if not cash:
+        raise TicketError("give your cash per currency, like --cash EUR=10 --cash USD=0")
+    fx_pct = fx_pct_of(cfg)
+    usd = cash.get("USD", 0.0)
+    total, used = usd, {}
+    for cur, amt in sorted(cash.items()):
+        if cur == "USD" or abs(amt) < 1e-9:
+            continue
+        rate = rates.get(cur + "USD")
+        if rate is None and rates.get("USD" + cur):
+            rate = 1.0 / rates["USD" + cur]
+        if not rate or rate <= 0:
+            raise TicketError("no exchange rate for %s: pass --rate %sUSD=... (US dollars for one %s, from "
+                              "get_price_snapshot on %s.USD)" % (cur, cur, cur, cur))
+        used[cur + "USD"] = rate
+        total += amt * rate * (1 - fx_pct / 100.0)
+    spend = math.floor(round(total * 100, 6)) / 100.0
+    pf = read_json(portfolio_path, "portfolio", required=False) or {}
+    pf["cash"] = spend
+    pf["cash_by_currency"] = {k: round(v, 2) for k, v in sorted(cash.items())}
+    pf["currency"] = str(cfg.get("account_currency") or
+                         next((k for k in sorted(cash) if k != "USD"), "USD")).upper()
+    pf["fx"] = dict(used, as_of=_utc_stamp(now_utc), fx_pct=fx_pct)
+    pf["source"] = "IBKR get_account_balances, written by ticket.py account"
+    pf.setdefault("positions", [])
+    write_json(portfolio_path, pf)
+    return pf
+
+
+def write_quote(prices_path, symbol, bid, ask, last, now_utc):
+    """A live IBKR quote -> trader/prices.json. The price used is the ask (what a buy pays),
+    else the last trade. Other symbols in the file are kept."""
+    sym = symbol.strip().upper()
+    vals = {"bid": bid, "ask": ask, "last": last}
+    for k, v in vals.items():
+        if v is not None and v <= 0:
+            raise TicketError("--%s must be a positive price" % k)
+    price, used = (ask, "ask") if ask else (last, "last")
+    if not price:
+        raise TicketError("give at least --ask (or --last) from get_price_snapshot")
+    doc = read_json(prices_path, "prices", required=False) or {}
+    stamp = _utc_stamp(now_utc)
+    doc.setdefault("prices", {})[sym] = price
+    doc.setdefault("detail", {})[sym] = {"bid": bid, "ask": ask, "last": last, "time": stamp, "fetched": stamp,
+                                         "source": "ibkr get_price_snapshot (%s)" % used}
+    doc["as_of"] = stamp
+    doc["source"] = doc.get("source") or "ibkr"
+    write_json(prices_path, doc)
+    return price, used
+
+
 # ---------------------------------------------------------------- commands
 
 def _clock(a):
@@ -699,6 +803,35 @@ def cmd_fill(a):
     print("Recorded %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(),
                                                                 _money(a.price), date, a.portfolio,
                                                                 _money(pf["cash"])))
+    if "cash_by_currency" in pf:
+        print("Your currency balances in %s are now out of date: write them again from IBKR "
+              "(get_account_balances, then ticket.py account)." % a.portfolio)
+    return 0
+
+
+def cmd_account(a):
+    cfg = read_json(a.config, "config", required=False) or {}
+    now = parse_now(a.now)
+    pf = write_account(a.portfolio, cfg, _pairs(a.cash, "--cash"), _pairs(a.rate, "--rate"), now)
+    parts = ["%s %s" % (_p(v), k) for k, v in pf["cash_by_currency"].items()]
+    rates = ["%s %s" % (k, v) for k, v in pf["fx"].items() if k not in ("as_of", "fx_pct")]
+    print("Wrote %s: cash %s%s." % (a.portfolio, ", ".join(parts), (" at " + ", ".join(rates)) if rates else ""))
+    print("You can spend about %s in US dollars (after about %s%% for changing currency)."
+          % (_money(pf["cash"]), ("%.4f" % pf["fx"]["fx_pct"]).rstrip("0").rstrip(".")))
+    if pf["cash_by_currency"].get("USD", 0) <= 0 and pf["currency"] != "USD":
+        print("No US dollars in the account: IBKR changes %s into dollars at each buy (AutoFX in a cash "
+              "account). In a margin account it can lend you the dollars instead, with interest."
+              % pf["currency"])
+    return 0
+
+
+def cmd_price(a):
+    now = parse_now(a.now)
+    price, used = write_quote(a.prices, a.symbol, a.bid, a.ask, a.last, now)
+    print("Wrote %s %s (%s, IBKR) to %s at %s New York. trader-budget and trader-risk use it for 15 minutes."
+          % (a.symbol.upper(), _p(price), used, a.prices, to_eastern(now).strftime("%H:%M")))
+    if used == "last":
+        print("No ask given: a buy usually pays the ask, which is a bit higher than the last trade.")
     return 0
 
 
@@ -826,6 +959,21 @@ def main(argv=None):
     p.add_argument("--plan", default="trader/plan.json")
     p.add_argument("--config", default="trader/config.json")
     clock(p)
+    p = sub.add_parser("account", help="write your IBKR cash and exchange rate to trader/portfolio.json")
+    p.add_argument("--cash", action="append", required=True, metavar="CUR=AMOUNT",
+                   help="cash per currency from get_account_balances, e.g. EUR=10 (repeat, or EUR=10,USD=0)")
+    p.add_argument("--rate", action="append", metavar="PAIR=RATE",
+                   help="US dollars for one unit, e.g. EURUSD=1.0714 (get_price_snapshot on EUR.USD)")
+    p.add_argument("--portfolio", default="trader/portfolio.json")
+    p.add_argument("--config", default="trader/config.json")
+    p.add_argument("--now")
+    p = sub.add_parser("price", help="write a live IBKR quote to trader/prices.json")
+    p.add_argument("symbol")
+    p.add_argument("--ask", type=float)
+    p.add_argument("--bid", type=float)
+    p.add_argument("--last", type=float)
+    p.add_argument("--prices", default="trader/prices.json")
+    p.add_argument("--now")
     p = sub.add_parser("log", help="today's decisions")
     p.add_argument("--state", default="trader/state/broker.json")
     clock(p)
@@ -836,7 +984,8 @@ def main(argv=None):
         return 1
     try:
         return {"show": cmd_show, "approve": cmd_approve, "decline": cmd_decline, "result": cmd_result,
-                "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log}[a.cmd](a)
+                "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log,
+                "account": cmd_account, "price": cmd_price}[a.cmd](a)
     except TicketError as e:
         print("ticket.py: %s" % e, file=sys.stderr)
         return 1

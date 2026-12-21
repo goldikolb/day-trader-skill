@@ -61,6 +61,13 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
 - **blocked**: tickers they never want to trade.
+- **fees**: the broker's price plan, so small trades are not eaten by fees: `"none"` (Alpaca),
+  `"ibkr_pro_fixed"` or `"ibkr_pro_tiered"` (Interactive Brokers; ask which one they have in IBKR).
+  Left out with `"broker": "ibkr"`, Fixed is assumed and every report says so.
+  **max_fee_pct_of_gain** (50): the fees for the buy and the sell may take at most this share of
+  the gain at the target.
+- **account_currency**: `"USD"`, or `"EUR"` for a euro account: then buying a US stock changes
+  euros into dollars, which costs a little too.
 - Keep **paper** true until they have watched it work on a paper account.
 
 ## Step 2: size the trade
@@ -73,7 +80,9 @@ With `"broker": "ibkr"` the order file has the same shape (trader-risk and
 trader-broker translate it), the report says that the stop-loss and
 take-profit are entered by hand in IBKR, and the file's `"paper"` is false
 unless the config writes `"paper": true`. The limits are in US dollars: with
-a euro account, use the dollars you can really spend.
+a euro account, set `"account_currency": "EUR"` and write the real balance
+first (trader-broker: `ticket.py account`), so the cash limit is the dollars
+you can really spend.
 
 Whole shares only: Alpaca takes no fractions in a bracket order. The size is
 the smallest of four limits:
@@ -90,7 +99,31 @@ plan's entry, or the price in `trader/prices.json` if it is fresh (under 15
 minutes old) and higher. A price that ran up since the plan means a bigger
 loss at the same stop, so fewer shares. A lower price never shrinks the risk.
 
-It refuses, and writes no order, when: the size is zero shares, the order is
+## Fees and currency
+
+The fees for the buy and the sell count. They come from `"fees"` in the config
+(the IBKR numbers were read on interactivebrokers.com on 2026-12-21; brokers
+change prices, so check them):
+
+| plan | per order |
+| --- | --- |
+| `ibkr_pro_fixed` | USD 0.005 a share, min USD 1.00, max 1% of the trade value (when 1% is less than the minimum, the 1% is charged), plus exchange fees (guessed at 0.003 a share) |
+| `ibkr_pro_tiered` | USD 0.0035 a share, min USD 0.35, max 1%, plus exchange and clearing fees (guessed at 0.0032 a share) |
+| sells, both IBKR plans | plus the SEC fee (0.0000206 x value) and FINRA TAF (0.000195 a share) |
+| `account_currency` not USD | the dollars you do not hold are changed at about 0.03% (`fx_pct`; IBKR AutoFX in a cash account) |
+
+Every number can be overridden: `"fees": {"plan": "ibkr_pro_fixed", "min_per_order_usd": 1.0, "fx_min_usd": 2}`.
+With fees, the **max loss** limit counts the shares plus the fees at the stop,
+and the **cash** limit counts the buy's fee. A trade whose gain at the target
+does not beat the fees, or where the fees take more than `max_fee_pct_of_gain`
+of it, is refused: you would pay to be right.
+
+Example, the dry run on 2026-12-21: SNAP, 1 share at 5.82, stop 5.70, target
+5.94, a 10 EUR account. Gain at the target $0.12. Fees with IBKR Pro Fixed:
+buy $0.07 (1% of 5.82 plus exchange), sell $0.07, euro change $0.01 = $0.15.
+After fees -$0.03, so: no order.
+
+It refuses, and writes no order, when: the fees beat the gain (above), the size is zero shares, the order is
 under the minimum, reward:risk is under `min_reward_risk`, the stop is not
 below the entry, the target is not above it (the move already happened), the
 plan is for another day, the ticker is blocked, or the plan is a short. Say
