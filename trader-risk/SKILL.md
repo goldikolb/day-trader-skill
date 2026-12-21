@@ -72,6 +72,7 @@ batch that is fine order by order but breaks a limit together is caught.
 | stop | (entries) no stop while `require_stop` is true (a bracket `stop_loss_stop_price`, or the order's plan stop); a stop on the wrong side of the entry |
 | loss | (entries) qty x (entry minus stop) over `max_loss_per_trade_usd` |
 | reward:risk | (entries) (target minus entry) / (entry minus stop) under `min_reward_risk` |
+| fees | (entries) the fees for the buy and the sell at the target are as big as the gain there, or take more than `max_fee_pct_of_gain` (50) of it. The fees come from `"fees"` in the config (trader-budget explains the plans; with `"broker": "ibkr"` and no `"fees"`, IBKR Pro Fixed is assumed and it warns) |
 | daily loss | (entries) the max losses at the stops of today's entries, plus this one, over `max_daily_loss_usd` |
 | trades | (entries) `max_trades_per_day` entries already placed today |
 | window | (entries) before `no_entries_before` or after `no_entries_after`, or the market is closed |
@@ -86,6 +87,15 @@ How the numbers work:
   `trader/prices.json` (under 15 minutes old). A plan written at 10:15 cannot
   understate the risk at 10:55 after the price ran up. An older price is not
   used, and it says so.
+- **Fees count as loss.** The max loss is the shares times the risk a share
+  plus the fees for the buy and the sell at the stop, so the per-trade and
+  daily limits hold with fees. The cash check adds the buy's fee.
+- **A euro account** (`"account_currency": "EUR"`): `trader/portfolio.json`
+  written by `ticket.py account` holds the real cash per currency and the
+  exchange rate; `cash` is the dollars you can really spend. A buy that needs
+  dollars you do not hold warns that IBKR changes them from euros (AutoFX in a
+  cash account; in a margin account it can be a USD loan with interest). No
+  portfolio file, or a rate over a day old, is a warning.
 - **Daily loss** counts the full max loss of every entry placed today, win or
   lose, as trader-broker logged it. Three full-size trades use up a $150 day.
 - **The window** is New York time, worked out in the tool (daylight saving
@@ -105,8 +115,11 @@ not at the broker, a price too old to use, an early close today.
 
 ## Steps
 
-1. If the price may have moved since the plan, refresh it first
-   (trader-alerts: `alerts.py quote TSLA --write`).
+1. If the price may have moved since the plan, refresh it first. With IBKR:
+   `get_price_snapshot` for the stock, then `ticket.py price SNAP --ask 5.84 --bid 5.83`
+   (trader-broker), so the risk is measured from the ask you would really pay.
+   Otherwise trader-alerts: `alerts.py quote TSLA --write`. Then size again
+   with trader-budget, because a higher price means fewer shares.
 2. Run `check.py`. Exit code 0 means every order passed, 1 means at least one
    was blocked.
 3. Tell the user the result in plain words, order by order: the max loss at

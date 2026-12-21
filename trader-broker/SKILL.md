@@ -167,33 +167,56 @@ and block `submit_order`, `modify_order` and `cancel_order` if they show up.
 
 Money: IBKR sizes nothing for you and the pack's limits are in US dollars.
 With a euro account, buying a US stock needs dollars: IBKR converts or lends
-them depending on the account type. Put the USD you can really spend in
-`trader/portfolio.json` and keep `allow_margin` false.
+them depending on the account type (a cash account changes them at the buy,
+AutoFX, about 0.03% on the rate; a margin account can lend them, with
+interest). Set `"account_currency": "EUR"` and `"fees"` (`"ibkr_pro_fixed"`
+or `"ibkr_pro_tiered"`, whichever the user has) in `trader/config.json`, keep
+`allow_margin` false, and write the real balance before each session:
+
+```bash
+# from get_account_balances (cash per currency) and get_price_snapshot on EUR.USD
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" account --cash EUR=10 --cash USD=0 --rate EURUSD=1.0714
+# right before the ticket, from get_price_snapshot on the stock
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" price SNAP --ask 5.84 --bid 5.83 --last 5.83
+```
+
+`account` writes `trader/portfolio.json`: `cash` is the dollars you can
+really spend (USD held plus the euros at the rate, minus the change fee),
+next to `cash_by_currency` and the rate; positions are kept. `price` writes
+the ask to `trader/prices.json`, which trader-budget and trader-risk use for
+15 minutes. After a fill, write the balances again from IBKR.
 
 ## Steps with Interactive Brokers
 
 1. `get_flow_type` once per session. Only REVIEW_AND_APPROVE goes on.
-2. `ticket.py show`. Only READY tickets go to the user. A ticket that says
+   Then `get_account_balances` and `get_price_snapshot` on EUR.USD, and
+   `ticket.py account` (above), so sizing uses the real balance.
+2. Right before the ticket: `get_price_snapshot` on the stock, `ticket.py
+   price SYMBOL --ask ...`, then trader-budget `size.py --write` and
+   trader-risk `check.py` again. If the ask ran up, the risk, the
+   reward:risk and the fees are measured from it, and the order may now be
+   blocked: then it is not offered.
+3. `ticket.py show`. Only READY tickets go to the user. A ticket that says
    CANNOT go to IBKR (dollar amount, fractional shares, stop type, ioc...) is
    never offered; it goes back to trader-budget.
-3. `search_contracts` for the symbol, pick the exact US row, then
+4. `search_contracts` for the symbol, pick the exact US row, then
    `ticket.py show --index N --conid <id>` and show that ONE ticket. Ask:
    "Place this order? Reply yes or no."
-4. `ticket.py approve --index N --reply "<reply word for word>" --conid <id>`.
+5. `ticket.py approve --index N --reply "<reply word for word>" --conid <id>`.
    Only after "Recorded your yes", call `create_order_instruction` with
    exactly the JSON it printed. Give the user the link it returns and say
    plainly: nothing is bought until you press Submit in IBKR.
-5. `ticket.py result --index N --status placed --broker-id <instruction id>`.
+6. `ticket.py result --index N --status placed --broker-id <instruction id>`.
    In this pack "placed" means it left Claude: it counts toward the daily
    limits even if the user never submits it. `--status failed --note ...`
    if the call failed.
-6. **The stop is manual.** The ticket prints it: right after the buy fills,
+7. **The stop is manual.** The ticket prints it: right after the buy fills,
    the user enters SELL qty, stop at the plan's stop, in the IBKR app (and
    the take-profit as a limit sell, linked OCA, if they want it). Until then
    only trader-alerts watches the stop. Say this every time.
-7. Fills: `get_account_trades` (period TODAY) or `get_account_orders`
+8. Fills: `get_account_trades` (period TODAY) or `get_account_orders`
    (`show_completed` true), then `ticket.py fill`.
-8. Flat by the close: `get_account_positions` for the qty, `ticket.py
+9. Flat by the close: `get_account_positions` for the qty, `ticket.py
    flatten`, `/trader-risk`, yes, then the user cancels their own stop in
    the IBKR app first (the connector cannot cancel live orders), then
    `create_order_instruction` for the sell and Submit in IBKR.

@@ -29,6 +29,13 @@ bigger loss at the same stop. Zero shares (the stop is too far away for your
 max loss) is a plain refusal: no order is written. So is a reward:risk under
 min_reward_risk (the price ran toward the target since the plan).
 
+Fees ("fees" in the config: none, ibkr_pro_fixed, ibkr_pro_tiered) count: the
+max loss limit includes the fees for the buy and the sell at the stop, the
+cash limit the buy's fee, and a trade whose gain at the target does not beat
+the fees (or loses more than max_fee_pct_of_gain of it to them) is refused.
+With "account_currency" other than USD the dollars you do not hold are changed
+at a small fee (fx_pct).
+
 Weights mode (kept from v1, no longer the headline): split a budget across a
 list of stocks by weight.
 
@@ -82,6 +89,8 @@ DEFAULTS = {
     "allow_margin": False,
     "allow_short": False,
     "pdt_guard": False,
+    "account_currency": "USD",
+    "max_fee_pct_of_gain": 50,
 }
 EPS = 1e-9
 FRESH_MINUTES = 15
@@ -90,6 +99,127 @@ SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "overs
 
 class SizeError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- fees and currency
+# The same block lives in trader-budget/size.py and trader-risk/check.py (each skill
+# stands alone); tests/test_fees.py checks the two copies agree.
+#
+# IBKR Pro US stock commissions, read on interactivebrokers.com (Commissions Stocks,
+# Spot Currencies, "What is AutoFX?") on 2026-12-21. Check them again before you rely
+# on them: brokers change prices.
+#   Fixed:  USD 0.005 a share, min USD 1.00 an order, max 1% of the trade value; when
+#           1% is less than the minimum, the 1% is charged. Plus exchange fees by venue.
+#   Tiered: USD 0.0035 a share (up to 300,000 shares a month), min USD 0.35, max 1%,
+#           plus exchange, clearing (USD 0.0002 a share) and pass-through fees.
+#   Regulatory (sells): SEC 0.0000206 x value, FINRA TAF 0.000195 a share (max 9.79);
+#           FINRA CAT 0.000003 a share, both sides.
+#   AutoFX (cash accounts, buys): about 0.03% on the exchange rate, no separate
+#           commission per the spot-currency page. A manual conversion costs
+#           0.20 bp, min USD 2.00.
+# "extra_per_share_usd" is a cautious guess for exchange fees, not a published number.
+
+FEE_PLANS = {
+    "none": {"per_share_usd": 0.0, "min_per_order_usd": 0.0, "max_pct_of_value": None,
+             "extra_per_share_usd": 0.0, "regulatory": False},
+    "ibkr_pro_fixed": {"per_share_usd": 0.005, "min_per_order_usd": 1.0, "max_pct_of_value": 1.0,
+                       "extra_per_share_usd": 0.003, "regulatory": True},
+    "ibkr_pro_tiered": {"per_share_usd": 0.0035, "min_per_order_usd": 0.35, "max_pct_of_value": 1.0,
+                        "extra_per_share_usd": 0.0032, "regulatory": True},
+}
+FEE_WORDS = {"none": "no commissions", "ibkr_pro_fixed": "IBKR Pro Fixed",
+             "ibkr_pro_tiered": "IBKR Pro Tiered", "custom": "your own fee numbers"}
+FX_DEFAULTS = {"fx_pct": 0.03, "fx_min_usd": 0.0}
+
+
+def _ceil_cent(x):
+    return math.ceil(round(x * 100, 6) - 1e-9) / 100.0 if x > 0 else 0.0
+
+
+def fee_model(cfg):
+    """The fee rules from the config: {"plan", "assumed", "currency", the plan's numbers, fx}.
+
+    "fees" in the config: a plan name ("ibkr_pro_fixed", "ibkr_pro_tiered", "none"), or
+    {"plan": ..., any number to override}. No "fees": IBKR Pro Fixed with "broker": "ibkr"
+    (marked assumed, so the reports say so), none otherwise (Alpaca charges no commission
+    on US stocks). "account_currency" (default "USD"): any other currency pays fx on buys."""
+    cfg = cfg or {}
+    raw = cfg.get("fees")
+    ibkr = str(cfg.get("broker", "alpaca")).strip().lower() == "ibkr"
+    assumed = raw is None and ibkr
+    if raw is None:
+        raw = "ibkr_pro_fixed" if ibkr else "none"
+    if isinstance(raw, str):
+        raw = {"plan": raw}
+    if not isinstance(raw, dict):
+        raise ValueError("\"fees\" in the config must be a plan name or an object")
+    plan = str(raw.get("plan") or "custom").strip().lower()
+    if plan not in FEE_PLANS and plan != "custom":
+        raise ValueError("unknown fee plan %r (ibkr_pro_fixed, ibkr_pro_tiered, none or custom)" % plan)
+    m = dict(FEE_PLANS.get(plan, FEE_PLANS["none"]))
+    m.update(FX_DEFAULTS)
+    for k in ("per_share_usd", "min_per_order_usd", "max_pct_of_value", "extra_per_share_usd",
+              "fx_pct", "fx_min_usd"):
+        if k in raw:
+            m[k] = None if raw[k] is None else float(raw[k])
+    if "regulatory" in raw:
+        m["regulatory"] = bool(raw["regulatory"])
+    m["plan"], m["assumed"] = plan, assumed
+    m["currency"] = str(cfg.get("account_currency") or "USD").strip().upper()
+    return m
+
+
+def order_fee(m, qty, price, side):
+    """Commission + exchange + regulatory fees for one stock order, in USD, rounded up to the cent."""
+    if not qty or qty <= 0 or not price or price <= 0:
+        return 0.0
+    value = qty * price
+    c = max(m["per_share_usd"] * qty, m["min_per_order_usd"])
+    if m.get("max_pct_of_value") is not None:
+        c = min(c, value * m["max_pct_of_value"] / 100.0)
+    c += (m.get("extra_per_share_usd") or 0.0) * qty
+    if m.get("regulatory"):
+        c += 0.000003 * qty
+        if side == "sell":
+            c += 0.0000206 * value + min(0.000195 * qty, 9.79)
+    return _ceil_cent(c)
+
+
+def fx_fee(m, usd_to_convert):
+    """What changing your account currency into usd_to_convert dollars costs (0 for a USD account)."""
+    if m["currency"] == "USD" or not usd_to_convert or usd_to_convert <= 0:
+        return 0.0
+    return _ceil_cent(max(usd_to_convert * (m.get("fx_pct") or 0.0) / 100.0, m.get("fx_min_usd") or 0.0))
+
+
+def trip_fees(m, qty, entry, exit_price, usd_native=None):
+    """Fees for buying qty at entry and selling at exit_price: {"buy", "sell", "fx", "total", "fx_usd"}.
+
+    usd_native: the US dollars already in the account (None = none, for a non-USD account).
+    Only the part of the buy that those dollars do not cover is changed from your currency."""
+    buy = order_fee(m, qty, entry, "buy")
+    sell = order_fee(m, qty, exit_price, "sell")
+    need = qty * entry + buy if qty else 0.0
+    have = usd_native if usd_native is not None else 0.0
+    fx_usd = round(max(need - have, 0.0), 2) if m["currency"] != "USD" else 0.0
+    fx = fx_fee(m, fx_usd)
+    return {"buy": buy, "sell": sell, "fx": fx, "fx_usd": fx_usd, "total": round(buy + sell + fx, 2)}
+
+
+def fee_words(m):
+    w = FEE_WORDS.get(m["plan"], m["plan"])
+    if m["assumed"]:
+        w += ", assumed: set \"fees\" in trader/config.json to your IBKR plan"
+    if m["currency"] != "USD":
+        w += "; account in %s, currency change about %s%%" % (m["currency"], _fee_num(m.get("fx_pct") or 0))
+        if m.get("fx_min_usd"):
+            w += " (min $%.2f)" % m["fx_min_usd"]
+    return w
+
+
+def _fee_num(x):
+    return ("%.4f" % x).rstrip("0").rstrip(".")
+
 
 
 # ---------------------------------------------------------------- time (New York, no tz files)
@@ -299,6 +429,8 @@ def _num(x):
 
 def money(x):
     x = float(x)
+    if x < -0.005:
+        return "-" + money(-x)
     if abs(x - round(x)) < 0.005:
         return "$" + "{:,.0f}".format(round(x))
     return "$" + "{:,.2f}".format(x)
@@ -306,13 +438,15 @@ def money(x):
 
 # ---------------------------------------------------------------- plan mode (the default)
 
-def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None):
+def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None, usd_native=None):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit  the limit price for a limit order (None = market)
     price  a FRESH latest price; a market order is sized at the higher of it and the plan's entry
     cash   the cash in trader/portfolio.json, if there is one
-    today  New York date (YYYY-MM-DD); a plan for another day is refused"""
+    today  New York date (YYYY-MM-DD); a plan for another day is refused
+    usd_native  the US dollars in the account (trader/portfolio.json cash_by_currency.USD);
+           with a non-USD account the rest of the buy is changed from your currency, at a fee"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -384,12 +518,35 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     limits.append({"name": "cash", "usd": available, "per": ref, "shares": shares_for(available, ref),
                    "how": "%s = %s / %s" % (cash_note, money(available), _price(ref))})
 
+    try:
+        fm = fee_model(c)
+    except ValueError as e:
+        raise SizeError(str(e))
+    for l in limits:
+        q = l["shares"]
+        if l["name"] == "max loss":
+            while q > 0 and q * risk + trip_fees(fm, q, ref, stop, usd_native)["total"] > max_loss + 0.005:
+                q -= 1
+        elif l["name"] == "cash":
+            while q > 0 and q * ref + trip_fees(fm, q, ref, ref, usd_native)["buy"] + \
+                    trip_fees(fm, q, ref, ref, usd_native)["fx"] > available + 0.005:
+                q -= 1
+        if q != l["shares"] or (l["name"] in ("max loss", "cash") and
+                                trip_fees(fm, max(q, 1), ref, stop, usd_native)["total"] > 0):
+            l["how"] += ", fees included"
+        l["shares"] = q
     qty = max(0, min(l["shares"] for l in limits))
     bound = [l["name"] for l in limits if l["shares"] == qty]
     for l in limits:
         l["binds"] = l["name"] == bound[0]
     cost = round(qty * ref, 2)
-    loss = round(qty * risk_c / 100.0, 2)
+    loss_price = round(qty * risk_c / 100.0, 2)
+    gain = round(qty * reward_c / 100.0, 2)
+    f_target = trip_fees(fm, qty, ref, target, usd_native)
+    f_stop = trip_fees(fm, qty, ref, stop, usd_native)
+    loss = round(loss_price + f_stop["total"], 2)
+    net_gain = round(gain - f_target["total"], 2)
+    fee_cap = _f(c.get("max_fee_pct_of_gain"))
     refusal = None
     if qty == 0:
         if bound[0] == "max loss":
@@ -403,6 +560,15 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         refusal = ("reward:risk %.2f (target %s, entry %s, stop %s) is under your minimum %s, so trader-risk "
                    "would block it. No order. Skip it, or make a new plan with trader-exit."
                    % (reward_c / float(risk_c), _price(target), _price(ref), _price(stop), _num(c["min_reward_risk"])))
+    elif f_target["total"] > 0 and (net_gain <= 0 or (fee_cap is not None and
+                                                       f_target["total"] > gain * fee_cap / 100.0 + 0.005)):
+        refusal = ("fees: about %s for the buy and the sell (%s) against a %s gain at the target, so %s. "
+                   "No order. With a small account, fees eat small trades: skip it, or trade a bigger "
+                   "move or more shares."
+                   % (money(f_target["total"]), FEE_WORDS.get(fm["plan"], fm["plan"]) + (", assumed" if fm["assumed"] else ""),
+                      money(gain),
+                      "you would lose money even if the target is hit" if net_gain <= 0 else
+                      "the fees take more than %s%% of the gain (\"max_fee_pct_of_gain\")" % _num(fee_cap)))
     elif cost < float(c.get("min_order_usd") or 0) - 0.005:
         refusal = ("%d share%s of %s is %s, under your %s minimum order. No order."
                    % (qty, "" if qty == 1 else "s", sym, money(cost), money(c["min_order_usd"])))
@@ -414,7 +580,11 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
         "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_usd": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
-        "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
+        "cost": cost, "max_loss": loss, "max_loss_price": loss_price, "gain_at_target": gain,
+        "net_gain_at_target": net_gain,
+        "fees": {"plan": fm["plan"], "assumed": fm["assumed"], "currency": fm["currency"],
+                 "words": fee_words(fm), "at_target": f_target, "at_stop": f_stop},
+        "flat_by": plan.get("flat_by") or c.get("flat_by"),
         "order_type": "limit" if limit is not None else "market", "refusal": refusal,
     }
 
@@ -432,7 +602,9 @@ def bracket_order(s):
            % (setup, s["symbol"], s["qty"], {"max loss": "%s max loss per trade" % money(s["max_loss_per_trade_usd"] or 0),
                                              "position cap": "position cap", "max order": "max order",
                                              "cash": "cash after the buffer"}[s["bound_by"]],
-              s["qty"], _price(s["risk_per_share"]), money(s["max_loss"])))
+              s["qty"], _price(s["risk_per_share"]), money(s["max_loss_price"])))
+    if s["fees"]["at_stop"]["total"]:
+        why += ", plus about %s fees" % money(s["fees"]["at_stop"]["total"])
     o.update({
         "order_class": "bracket",
         "take_profit_limit_price": _price(s["target"]),
@@ -442,6 +614,10 @@ def bracket_order(s):
                  "risk_per_share": s["risk_per_share"], "max_loss": s["max_loss"], "setup": s["setup"],
                  "entry_time": s["entry_time"], "flat_by": s["flat_by"]},
     })
+    if s["fees"]["at_target"]["total"] or s["fees"]["at_stop"]["total"]:
+        o["plan"].update({"fees_round_trip": s["fees"]["at_target"]["total"],
+                          "gain_at_target": s["gain_at_target"], "net_gain_at_target": s["net_gain_at_target"],
+                          "fees": s["fees"]["words"]})
     return o
 
 
@@ -478,12 +654,24 @@ def plan_report(s, order, notes=(), broker="alpaca"):
                                                       "  <- binds" if l["binds"] else ""))
     lines.append("")
     if order is None:
+        if s["qty"] and s["fees"]["at_target"]["total"]:
+            lines.append("Fees (%s): about %s for the round trip at %d share%s; gain at the target %s, "
+                         "after fees %s." % (s["fees"]["words"], money(s["fees"]["at_target"]["total"]), s["qty"],
+                                             "" if s["qty"] == 1 else "s", money(s["gain_at_target"]),
+                                             money(s["net_gain_at_target"])))
         lines.append("No order: " + s["refusal"])
         lines.append("Education and tooling, not financial advice.")
         return "\n".join(lines)
     lines.append("Size: %d shares of %s = %s at %s. Max loss at the stop: %d x %s = %s."
                  % (s["qty"], s["symbol"], money(s["cost"]), _price(s["entry"]), s["qty"],
-                    _price(s["risk_per_share"]), money(s["max_loss"])))
+                    _price(s["risk_per_share"]), money(s["max_loss_price"])))
+    ft, fs = s["fees"]["at_target"], s["fees"]["at_stop"]
+    if ft["total"] or fs["total"]:
+        lines.append("Fees (%s): buy %s, sell %s%s = about %s for the round trip."
+                     % (s["fees"]["words"], money(ft["buy"]), money(ft["sell"]),
+                        (", currency change %s" % money(ft["fx"])) if ft["fx"] else "", money(ft["total"])))
+        lines.append("At the target you keep about %s after fees; at the stop you lose about %s with fees."
+                     % (money(s["net_gain_at_target"]), money(s["max_loss"])))
     lines.append("A stop is an order, not a promise: in a fast market it can fill below %s." % _price(s["stop"]))
     lines.append("")
     if broker == "ibkr":
@@ -819,11 +1007,14 @@ def run_plan(a, cfg):
             notes.append("%s in %s is %s: not used (older than %d minutes). Sized at the plan's entry."
                          % (sym, ppath, ("from " + to_eastern(t).strftime("%Y-%m-%d %H:%M") + " New York")
                             if t else "undated", FRESH_MINUTES))
-    cash = None
+    cash, usd_native = None, None
     if a.portfolio and os.path.exists(a.portfolio):
         pf = read_json(a.portfolio, "portfolio")
         cash = _f(pf.get("cash")) if isinstance(pf, dict) else None
-    s = size_trade(plan, cfg, a.budget, limit, price, cash, today)
+        byc = pf.get("cash_by_currency") if isinstance(pf, dict) else None
+        if isinstance(byc, dict):
+            usd_native = _f(byc.get("USD")) or 0.0
+    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, usd_native)
     order = bracket_order(s)
     if order and a.write:
         src = "trader/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
